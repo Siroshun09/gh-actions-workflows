@@ -42,8 +42,10 @@ on:
         type: string
         default: "."
       tag-name:
-        required: true
+        description: "The release to upload the archive to. When empty, the archive is only uploaded as an artifact."
+        required: false
         type: string
+        default: ""
 
 jobs:
   build-and-upload:
