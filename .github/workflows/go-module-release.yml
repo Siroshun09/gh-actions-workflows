@@ -1,0 +1,154 @@
+name: Go Module Release
+# Tags the next version of a Go module, creates a GitHub release after the
+# environment's approval, and attaches the binaries built by go-release.yml.
+#
+# The caller must:
+# - run it from its default branch (other refs are refused),
+# - create the environment with required reviewers (the release is refused otherwise),
+# - grant the job `contents: write` and `actions: read`.
+on:
+  workflow_call:
+    inputs:
+      module-dir:
+        description: |
+          Directory of the module's go.mod, relative to the repository root.
+          Tags follow Go's convention: v1.2.3 for ".", <module-dir>/v1.2.3 otherwise.
+        type: string
+        required: false
+        default: "."
+      bump:
+        description: "The part of the version to increment: major, minor or patch"
+        type: string
+        required: true
+      environment:
+        description: "The environment whose reviewers approve the release"
+        type: string
+        required: false
+        default: "release"
+      binary-name:
+        description: "The name of the binary to attach. No binaries are built when empty."
+        type: string
+        required: false
+        default: ""
+      go-filepath:
+        description: "The package to build, relative to module-dir"
+        type: string
+        required: false
+        default: "."
+      build-arguments:
+        type: string
+        required: false
+        default: 'build -mod=readonly -trimpath -ldflags="-s -w"'
+      target-os:
+        description: "JSON array of GOOS values to build for"
+        type: string
+        required: false
+        default: '["linux", "darwin", "windows"]'
+      target-arch:
+        description: "JSON array of GOARCH values to build for"
+        type: string
+        required: false
+        default: '["amd64", "arm64"]'
+
+permissions: {}
+
+jobs:
+  version:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+      previous: ${{ steps.next.outputs.previous }}
+    steps:
+      - name: "Check the environment"
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without required reviewers, the release job would run without approval.
+          # GitHub also creates a missing environment without any protection.
+          reviewed="$(gh api "repos/${GITHUB_REPOSITORY}/environments/${ENVIRONMENT}" \
+            --jq 'any(.protection_rules[]; .type == "required_reviewers")' || true)"
+          if [[ "${reviewed}" != "true" ]]; then
+            echo "::error::Create the environment '${ENVIRONMENT}' with required reviewers"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: "Compute the next version"
+        id: next
+        env:
+          DIR: ${{ inputs.module-dir }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          prefix=""
+          if [[ "${DIR}" != "." ]]; then
+            prefix="${DIR%/}/"
+          fi
+
+          latest="$(git tag --list "${prefix}v*" \
+            | sed -nE "s|^${prefix}v([0-9]+\.[0-9]+\.[0-9]+)$|\1|p" \
+            | sort -V | tail -n 1)"
+          IFS=. read -r major minor patch <<< "${latest:-0.0.0}"
+
+          case "${BUMP}" in
+            major) major=$((major + 1)) minor=0 patch=0 ;;
+            minor) minor=$((minor + 1)) patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+            *) echo "::error::bump must be major, minor or patch"; exit 1 ;;
+          esac
+
+          # From v2 on, Go requires the major version at the end of the module path.
+          module="$(sed -n 's/^module[[:space:]]*//p' "${DIR}/go.mod")"
+          if (( major >= 2 )) && [[ "${module}" != */v${major} ]]; then
+            echo "::error::Rename the module ${module} to end with /v${major} first"
+            exit 1
+          fi
+
+          tag="${prefix}v${major}.${minor}.${patch}"
+          echo "Releasing ${tag} (previous: ${latest:-none})"
+          {
+            echo "tag=${tag}"
+            echo "previous=${latest:+${prefix}v${latest}}"
+          } >> "${GITHUB_OUTPUT}"
+
+  release:
+    needs: version
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: write
+    steps:
+      - name: "Create the release"
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "${TAG}" --generate-notes ${PREVIOUS:+--notes-start-tag "${PREVIOUS}"}
+
+  build:
+    if: inputs.binary-name != ''
+    needs: [version, release]
+    strategy:
+      matrix:
+        target-os: ${{ fromJSON(inputs.target-os) }}
+        target-arch: ${{ fromJSON(inputs.target-arch) }}
+      fail-fast: false
+    permissions:
+      contents: write
+    uses: Siroshun09/gh-actions-workflows/.github/workflows/go-release.yml@v1
+    with:
+      working-dir: ${{ inputs.module-dir }}
+      go-filepath: ${{ inputs.go-filepath }}
+      binary-name: ${{ inputs.binary-name }}
+      build-arguments: ${{ inputs.build-arguments }}
+      target-os: ${{ matrix.target-os }}
+      target-arch: ${{ matrix.target-arch }}
+      tag-name: ${{ needs.version.outputs.tag }}
