@@ -1,6 +1,7 @@
 name: Go Module Release
-# Tags the next version of a Go module, creates a GitHub release after the
-# environment's approval, and attaches the binaries built by go-release.yml.
+# Computes the next version of a Go module, builds its binaries with go-release.yml,
+# and after the environment's approval, tags it and creates a GitHub release with them.
+# Nothing is tagged or released when a build fails.
 #
 # The caller must:
 # - run it from its default branch (other refs are refused),
@@ -117,32 +118,17 @@ jobs:
             echo "previous=${latest:+${prefix}v${latest}}"
           } >> "${GITHUB_OUTPUT}"
 
-  release:
-    needs: version
-    runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
-    permissions:
-      contents: write
-    steps:
-      - name: "Create the release"
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-          PREVIOUS: ${{ needs.version.outputs.previous }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
-            --title "${TAG}" --generate-notes ${PREVIOUS:+--notes-start-tag "${PREVIOUS}"}
-
   build:
     if: inputs.binary-name != ''
-    needs: [version, release]
+    needs: version
     strategy:
       matrix:
         target-os: ${{ fromJSON(inputs.target-os) }}
         target-arch: ${{ fromJSON(inputs.target-arch) }}
       fail-fast: false
     permissions:
-      contents: write
+      contents: read
+    # Without tag-name, go-release.yml only uploads the archive as an artifact.
     uses: Siroshun09/gh-actions-workflows/.github/workflows/go-release.yml@v1
     with:
       working-dir: ${{ inputs.module-dir }}
@@ -151,4 +137,43 @@ jobs:
       build-arguments: ${{ inputs.build-arguments }}
       target-os: ${{ matrix.target-os }}
       target-arch: ${{ matrix.target-arch }}
-      tag-name: ${{ needs.version.outputs.tag }}
+
+  release:
+    needs: [version, build]
+    # build is skipped when there are no binaries.
+    if: >-
+      !cancelled() && needs.version.result == 'success'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: write
+    steps:
+      - if: inputs.binary-name != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.binary-name }}-*
+          path: dist
+          merge-multiple: true
+      - name: "Create the release"
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+          BINARY_NAME: ${{ inputs.binary-name }}
+          TARGET_OS: ${{ inputs.target-os }}
+          TARGET_ARCH: ${{ inputs.target-arch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=()
+          if [[ -n "${BINARY_NAME}" ]]; then
+            files=(dist/*)
+            # go-release.yml does not fail when the artifact upload fails, so count the archives.
+            want="$(jq -n --argjson os "${TARGET_OS}" --argjson arch "${TARGET_ARCH}" '($os | length) * ($arch | length)')"
+            if [[ "${#files[@]}" -ne "${want}" ]]; then
+              echo "::error::Expected ${want} archives, found ${#files[@]}"
+              exit 1
+            fi
+          fi
+          # With files, gh publishes the release only after uploading all of them.
+          gh release create "${TAG}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" \
+            --title "${TAG}" --generate-notes ${PREVIOUS:+--notes-start-tag "${PREVIOUS}"}
