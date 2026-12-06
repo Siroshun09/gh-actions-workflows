@@ -12,6 +12,7 @@ on:
           - Codec4J
           - ConfigAPI
           - Event4J
+          - gradle-plugins
           - jfun
           - mcmsgdef
           - Serialization
