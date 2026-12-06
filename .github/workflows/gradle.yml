@@ -71,7 +71,7 @@ jobs:
           chmod +x ./gradlew
           # Maven Central answers 429 (Too Many Requests) for dependencies that are not cached yet, and Gradle gives up
           # after about a second. Retry only for that; any other failure is final.
-          for attempt in 1 2 3; do
+          for _ in 1 2 3; do
             ./gradlew ${{ inputs.build-arguments }} 2>&1 | tee "$RUNNER_TEMP/gradle.log" && exit 0
             grep -q "Received status code 429" "$RUNNER_TEMP/gradle.log" || exit 1
             echo "::warning::Rate-limited (429) while downloading dependencies; retrying in 30 seconds"
